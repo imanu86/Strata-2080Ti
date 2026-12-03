@@ -100,6 +100,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
+    target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
+  else()
+    target_sources(strata_kernels PRIVATE src/kernels/loop_adapter_stub.cpp)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
