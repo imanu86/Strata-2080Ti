@@ -3,6 +3,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -26,7 +27,9 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+// Keep each verifier row on the same reduction path regardless of draft-window width.
+// Longer prefill chunks still use cuBLAS.
+constexpr int kCublasMinTok = kVerifyLongT + 1;
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
