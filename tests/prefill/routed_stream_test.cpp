@@ -32,7 +32,8 @@ struct Case {
     int publish_delay = 5;   // ticks from the end of layer l-1 to layer l's routing
     int compute_ticks = 1;   // ticks per routed entry
     bool publish = true;     // false: no layer is ever published (the fused path, or the switch off)
-    int staged_every = 0;    // every n-th entry has a stager job (never dropped); 0: none
+    int staged_every = 0;    // every n-th entry has a stager job; 0: none
+    bool wide = false;       // STRATA_PREFILL_ROUTED_STREAM=2: stager jobs may be dropped too (false: never)
     unsigned seed = 1;
 };
 
@@ -142,7 +143,9 @@ struct SimOps {
         const long k = s.slot_last_issue[(size_t) slot];
         return k < 0 || s.landed_k[(size_t) k];
     }
-    bool droppable(const Entry& en) { return en.job < 0; }
+    size_t n_dropped = 0;
+    bool droppable(const Entry& en) { return s.c.wide || en.job < 0; }
+    void dropped(const Entry&) { ++n_dropped; }
     void issue(size_t k, int sl) {
         if (k >= consumed() + (size_t) s.c.ring) s.ring_violation = true;
         // the copy waits for the slot's previous entry to be released (its `used` event): the ring rule above
@@ -188,9 +191,11 @@ static void run_case(const Case& c, const char* name, size_t* dropped_out = null
     for (size_t k = 0; k < s.seq.size(); ++k) {
         const Entry& en = s.seq[k];
         const bool unr = s.cnt[(size_t) en.l][(size_t) en.e] == 0;
-        if (unr && en.job < 0) ++unrouted;
-        if (s.dropped_k[k] && (!unr || en.job >= 0 || !c.publish)) ++bad_drop;
+        if (unr && (c.wide || en.job < 0)) ++unrouted;
+        if (s.dropped_k[k] && (!unr || (en.job >= 0 && !c.wide) || !c.publish)) ++bad_drop;
     }
+    std::snprintf(buf, sizeof buf, "%s: one dropped() call a dropped entry", name);
+    expect(tops.n_dropped == r.dropped, buf);
     std::snprintf(buf, sizeof buf, "%s: only unrouted, arena-copied entries of published layers dropped (%zu bad)", name, bad_drop);
     expect(bad_drop == 0, buf);
     std::printf("  %-34s entries %5zu  unrouted %5zu  dropped %5zu (%.0f%% of unrouted)  max queued %zu  ticks %lld\n", name,
@@ -227,6 +232,7 @@ static void threaded_case(unsigned seed, int depth) {
         bool stop() { return false; }
         bool landed(int slot) { const long k = last[(size_t) slot].load(); return k < 0 || landed_v[(size_t) k].load(); }
         bool droppable(const Entry& en) { return en.job < 0; }
+        void dropped(const Entry&) {}
         void issue(size_t k, int sl) {
             if (k >= consumed() + (size_t) s.c.ring) ring_bad = true;
             last[(size_t) sl].store((long) k);
@@ -286,6 +292,8 @@ int main() {
     expect(!rs::enabled_from(""), "empty: off");
     expect(!rs::enabled_from("0"), "0: off");
     expect(rs::enabled_from("1"), "1: on");
+    expect(rs::enabled_from("2") && rs::wide_from("2"), "2: on, peers and staged entries included");
+    expect(!rs::wide_from(nullptr) && !rs::wide_from("0") && !rs::wide_from("1"), "unset, 0 and 1: not wide");
     expect(rs::depth_from(nullptr) == rs::kDefaultDepth, "depth unset: default");
     expect(rs::depth_from("8") == 8, "depth 8");
     expect(rs::depth_from("0") == 1 && rs::depth_from("-4") == 1, "depth clamps to 1");
@@ -362,6 +370,13 @@ int main() {
         Case c;   // stager jobs are never dropped
         c.staged_every = 3; c.publish_delay = 1; c.link_ticks = 20;
         run_case(c, "with stager jobs");
+    }
+    {
+        Case c;   // =2: nearly every entry staged (a capped arena), dropped like the others
+        c.wide = true; c.staged_every = 1; c.publish_delay = 1; c.link_ticks = 40; c.ring = 20;
+        size_t d = 0, u = 0;
+        run_case(c, "wide, every entry staged", &d, &u);
+        expect(d > 0 && d >= u * 8 / 10, "wide: most unrouted staged entries dropped");
     }
     {
         Case c;   // a ring smaller than a layer, depth larger than the ring

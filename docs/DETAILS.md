@@ -1147,6 +1147,14 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
+`STRATA_PREFILL_ROUTED_STREAM=2` (opt-in, this fork; not measured yet) does the same beside peer servers (`--peer-device`)
+and also drops the entries the Stager copies (a capped arena, `STRATA_ARENA_PIN_GIB`, leaves most experts there, and `=1`
+never drops those). Only the primary card's ring is walked this way; the peer's own ring still copies every expert.
+
+`STRATA_HC_FAST=1` (opt-in, port of upstream PR #7709; not measured here yet): the decode window's hyper-connection read on
+smaller blocks. At start the engine compares it bit for bit with the plain read on the card and leaves it off if a bit
+differs. `STRATA_HC_FAST_UP=0` keeps the default up kernel.
+
 ### RTX 20 (Turing, sm_75) kernels (opt-in)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise

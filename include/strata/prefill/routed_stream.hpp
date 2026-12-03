@@ -33,6 +33,11 @@ constexpr int kMaxDepth = 256;
 // STRATA_PREFILL_ROUTED_STREAM: unset, empty or 0 is off; any other number is on.
 inline bool enabled_from(const char* v) { return v != nullptr && v[0] != '\0' && std::atoi(v) != 0; }
 
+// STRATA_PREFILL_ROUTED_STREAM=2 (ours): the routed walk also beside peer servers (--peer-device: only the PRIMARY's ring
+// is walked this way, the peer's own ring keeps its walk) and also for the entries the Stager copies into its pinned
+// buffers (a capped arena, STRATA_ARENA_PIN_GIB, leaves most experts there and =1 never drops those).
+inline bool wide_from(const char* v) { return enabled_from(v) && std::atoi(v) >= 2; }
+
 // STRATA_PREFILL_ROUTED_STREAM_DEPTH: the copies kept queued ahead of the link (default 16, clamped to 1..256).
 inline int depth_from(const char* v) {
     if (v == nullptr || v[0] == '\0') return kDefaultDepth;
@@ -92,19 +97,20 @@ private:
     std::unique_ptr<std::atomic<uint8_t>[]> pub_;
 };
 
-// The walk's operations as six callables (prefill.cpp passes lambdas; a test may pass any type with these members).
-template <class C, class S, class L, class D, class I, class Y>
+// The walk's operations as seven callables (prefill.cpp passes lambdas; a test may pass any type with these members).
+template <class C, class S, class L, class D, class X, class I, class Y>
 struct FnOps {
     C consumed;
     S stop;
     L landed;
     D droppable;
+    X dropped;
     I issue;
     Y idle;
 };
-template <class C, class S, class L, class D, class I, class Y>
-FnOps<C, S, L, D, I, Y> make_ops(C c, S s, L l, D d, I i, Y y) {
-    return FnOps<C, S, L, D, I, Y>{c, s, l, d, i, y};
+template <class C, class S, class L, class D, class X, class I, class Y>
+FnOps<C, S, L, D, X, I, Y> make_ops(C c, S s, L l, D d, X x, I i, Y y) {
+    return FnOps<C, S, L, D, X, I, Y>{c, s, l, d, x, i, y};
 }
 
 struct WalkResult {
@@ -119,7 +125,8 @@ struct WalkResult {
 //   size_t consumed()            the consumer's give-back count (acquire load of a_consumed)
 //   bool stop()                  the chunk is ending early
 //   bool landed(int slot)        the copy last issued into `slot` has completed (a query, never a wait)
-//   bool droppable(const E&)     the entry may be dropped (its blob is copied straight from the pinned arena)
+//   bool droppable(const E&)     the entry may be dropped (=1: its blob is copied straight from the pinned arena; =2: any)
+//   void dropped(const E&)       the entry was dropped: whoever was preparing its bytes may stop
 //   void issue(size_t k, int sl) enqueue entry k's copy into slot sl exactly as the default walk does
 //   void idle()                  nothing to do yet (yield)
 // An entry is copied only when (1) the ring has room for it (k < consumed() + ring, as without the switch) and
@@ -144,6 +151,7 @@ WalkResult issue_walk(const std::vector<Entry>& seq, size_t ring, int depth, con
             ops.idle();
         }
         if (drop) {
+            ops.dropped(en);
             ++r.dropped;
         } else {
             const int sl = (int) (k % ring);

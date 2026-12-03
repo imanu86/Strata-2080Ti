@@ -4486,15 +4486,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STRATA_PREFILL_ROUTED_STREAM=1 (opt-in, routed_stream.hpp): the issuer keeps at most a few copies queued
         // ahead of the link (STRATA_PREFILL_ROUTED_STREAM_DEPTH, default 16), each layer's routing is published once
         // its router has run (host grouping below), and an entry not yet issued that no token of the chunk routes to
-        // is dropped.  Routed entries are copied as below, into the same slots: the same bits.  The threaded issuer
-        // on one GPU only (no peer prompt ring), and not with STRATA_PREFILL_COPY_EVENT_EVERY > 1 or
-        // STRATA_PREFILL_COPY_WAIT_DEDUPE=1, whose copy records the routed walk does not write (routed_stream::eligible);
+        // is dropped.  Routed entries are copied as below, into the same slots: the same bits.  =1: the threaded issuer
+        // on one GPU only (no peer prompt ring); =2: beside peer servers too, staged entries included; neither with
+        // STRATA_PREFILL_COPY_EVENT_EVERY > 1 or STRATA_PREFILL_COPY_WAIT_DEDUPE=1, whose copy records the routed walk does not write (routed_stream::eligible);
         // unset, nothing here runs and the loop below is the walk.  Declared
         // before the issuer thread, so they outlive it on every return (IssuerJoin joins it first).
         static const bool rs_env = routed_stream::enabled_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM"));
         static const int rs_depth = routed_stream::depth_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM_DEPTH"));
+        // =2: the primary's ring holds only experts no server computes (the plan above left the others out of `seq`), and
+        // the consumer reads an entry only if its layer routed it: the walk needs nothing from the peer's own ring
+        static const bool rs_wide = routed_stream::wide_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM"));
+        const bool rs_peer = m.pp != nullptr && !rs_wide;
         const bool rs_on = rs_env && routed_stream::eligible(
-            stream_all, issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe);
+            stream_all, issuer_on, rs_peer, copy_event_every, copy_wait_dedupe);
         routed_stream::RouteGate rs_gate;
         size_t rs_dropped = 0;
         if (rs_on) {
@@ -4508,7 +4512,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (static bool said_off = false; !said_off) {
                 said_off = true;
                 std::fprintf(stderr, "strata: STRATA_PREFILL_ROUTED_STREAM=1 is not used: %s\n",
-                             routed_stream::held_off(issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe));
+                             routed_stream::held_off(issuer_on, rs_peer, copy_event_every, copy_wait_dedupe));
             }
         }
         std::atomic<size_t> a_issued{0}, a_consumed{0};
@@ -4554,7 +4558,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         [&] { return a_consumed.load(std::memory_order_acquire); },
                         [&] { return a_stop.load(std::memory_order_acquire); },
                         [&](int sl) { return cudaEventQuery(m.copied[sl]) != cudaErrorNotReady; },
-                        [](const StreamEntry& en) { return en.job < 0; },
+                        [](const StreamEntry& en) { return rs_wide || en.job < 0; },
+                        [&](const StreamEntry& en) {
+                            if (en.job < 0) return;
+                            // never issued: a stager thread that has not started it skips the RAM copy, and the watermark
+                            // passes it (every job below was issued or dropped - the walk is in order), or the jobs a
+                            // ring further on would wait for its DMA forever
+                            m.stager->skip(en.job);
+                            m.stager->pass(en.job + 1);
+                        },
                         [&](size_t idx, int sl) {   // the copy of the loop below, unchanged
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
