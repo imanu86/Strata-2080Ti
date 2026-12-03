@@ -255,13 +255,14 @@ struct GrMulti {
 // d = amax / 127, roundf(x / d), ds = (d, sum) - the bytes the separate launch writes.
 struct GrQ81 { half2 ds; int8_t qs[32]; };
 static_assert(2 * 16 == 32, "two up blocks per q8_1 group");
-__device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) {
+template <int BLOCKS_PER_Q8 = 2>
+__device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     __shared__ int last;
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
         unsigned* c = m.a[0].q8_cnt + d0 / 32;
-        last = atomicAdd(c, 1u) == 1u;
+        last = atomicAdd(c, 1u) == (unsigned) (BLOCKS_PER_Q8 - 1);
         if (last) atomicExch(c, 0u);
     }
     __syncthreads();
@@ -282,6 +283,7 @@ __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) {
     y->qs[lane] = q;
     if (lane == 0) y->ds = q8_1_ds(d, sum);   // #606: clamped scale/sum - an unclamped pair NaN-poisons the dot path
 }
+__device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) { gr_q8_tail_n<2>(m, d0); }
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
 __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
     __shared__ float part[WARPS][HC];
@@ -1389,6 +1391,218 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
     }
 }
 
+#if !defined(__HIPCC__)
+// ---- STRATA_HC_FAST=1 (opt-in, CUDA): the down and up projections of the read on more, smaller blocks.
+// The staged down kernel runs 41 blocks of 8 rows (half the SMs of an 84-SM card idle) and walks its row in 8 tiles,
+// each behind a barrier and a cp.async wait; gr_up75_kernel runs 160 blocks of 16 columns, so on an 84-SM card 76 SMs
+// get two blocks and 8 get one.  fused_gr_bench (24 cold weight sets, nsys kernel times) on an RTX 3090 Ti at 1770 MHz,
+// staged down -> gr_down_hcf_kernel: T 1 10.4 -> 9.0 us, T 3 19.4 -> 15.7, T 6 27.1 -> 23.2, T 8 34.7 -> 28.8; up
+// (gr_up_multi_kernel below 3 tokens, gr_up75_kernel from 3) -> gr_up_hcf_kernel: T 1 13.2 -> 8.4, T 2 15.3 -> 10.3,
+// T 3 13.7 -> 11.5, T 4 15.7 -> 13.7, T 6 18.3 -> 16.2, T 8 21.6 -> 19.8.  A cold 6.6 MB read alone takes ~9.1 us
+// there (720 GB/s); what is left above that at 2+ tokens grows with the tokens (the activations every row's warp
+// reads), not with the weights.  The norm stays the variant's own kernel.
+// weights streamed once: past L1 (they would evict the activations every warp of the SM reads)
+__device__ __forceinline__ uint4 ldg_stream16(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return __ldg(p);   // the cache hint needs sm_70; a Pascal card (sm_60 / sm_61) takes the plain load, same values
+#endif
+}
+// The down projection: a block is ONE warp and one row (324 blocks: 4 a SM, spread over every SM - blocks of 2-8 warps
+// measured slower at every token count, with or without barriers to keep their warps together), the row's 40 chunks
+// a lane fully unrolled, the weights PW chunks and the T tokens' activations (xn, written by the norm kernel before)
+// PX chunks ahead of the dot that uses them, in register rings; no shared memory, no barrier.  Every value has the
+// staged kernel's operations in its order: lane L sums the chunks L + 32 q in ascending q (acc += the chunk's 8-FMA
+// dot, floats 0-3 then 4-7), the xor butterfly, lane k writes token k's lo (silu of the sum / HC) or inject.
+template <int T, int PW, int PX>
+__global__ void __launch_bounds__(32) gr_down_hcf_kernel(GrMulti m) {
+    constexpr int NQ = D / 8 / 32;                   // chunks of 8 a lane: 40 in Flash-Next
+    static_assert(PW >= 1 && PX >= 1 && PW <= NQ && PX <= NQ, "rings");
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x;                      // rows >= LR (the inject rows) are launched only with w_inject
+    const uint16_t* wrow = row >= LR ? m.a[0].w_inject + (size_t) (row - LR) * D : m.a[0].w_down + (size_t) row * D;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow) + lane;
+    const float4* x4 = reinterpret_cast<const float4*>(m.xn) + 2 * lane;
+    uint4 w[PW];
+    float4 xa[PX][T], xb[PX][T];
+#pragma unroll
+    for (int q = 0; q < PW; ++q) w[q] = ldg_stream16(w4 + 32 * q);
+#pragma unroll
+    for (int q = 0; q < PX; ++q)
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            xa[q][k] = __ldg(x4 + (size_t) k * (D / 4) + 64 * q);
+            xb[q][k] = __ldg(x4 + (size_t) k * (D / 4) + 64 * q + 1);
+        }
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {                   // chunk j = lane + 32 q, ascending q
+        const Bf16x8 u = unpack8(w[q % PW]);
+        if (q + PW < NQ) w[q % PW] = ldg_stream16(w4 + 32 * (q + PW));
+        float4 ca[T], cb[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) { ca[k] = xa[q % PX][k]; cb[k] = xb[q % PX][k]; }
+        if (q + PX < NQ) {
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                xa[q % PX][k] = __ldg(x4 + (size_t) k * (D / 4) + 64 * (q + PX));
+                xb[q % PX][k] = __ldg(x4 + (size_t) k * (D / 4) + 64 * (q + PX) + 1);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[k] += dot8u(u, ca[k], cb[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float s = warp_sum(acc[k]);
+        if (lane != k) continue;
+        if (row >= LR) {
+            m.a[k].inject_out[row - LR] = s;
+        } else {
+            const float x = s / (float) HC;
+            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+        }
+    }
+}
+
+// The up projection on narrower blocks: W warps own W columns (x HC streams = 4 rows a warp, row i of a warp = stream
+// i, column d0 + warp), so N / W blocks (320 at W 8) share the card evenly where gr_up75_kernel's 160 blocks of 16
+// columns leave 8 of 84 SMs with half the work.  A warp's 4 rows and their tails are loaded at once, as in one batch
+// of gr_up75_kernel; every row's lane sums (lane j: chunk j, lanes 0-7 plus the tail chunk 32 + j shuffled from lane
+// 8 i + j), its xor tree and the epilogue are gr_up75_kernel's (= gr_up_multi_kernel's): the same bits.
+template <int T, int W, bool EARLY = true>
+__global__ void __launch_bounds__(32 * W) gr_up_hcf_kernel(GrMulti m) {
+    static_assert(HC == 4 && W == 8 && N % 32 == 0, "geometry: 4 blocks a q8_1 group, a warp a token");   // LR == 320 checked where launched
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float g[T][HC][W];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * W, dd = warp;
+    const int tj = lane & 7, ti = lane >> 3;       // tail: chunk 32 + tj of row (stream) ti
+    uint4 wa[HC], wt;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) wa[c] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) (c * N + d0 + dd) * LR) + lane);
+    wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) (ti * N + d0 + dd) * LR) + 32 + tj);
+    // the epilogue's inputs (lane k: token k): EARLY loads them with the weights, else after the dots (fewer registers)
+    const bool mine_tok = lane < T;
+    const FusedGrArgs& ea = m.a[mine_tok ? lane : 0];
+    const bool apply = ea.apply;
+    float rv[HC], wn[HC], rsc[HC], ip[HC], bo = 0.0f;
+    auto epi_loads = [&] {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            rv[c] = ea.R[c * N + d0 + dd];
+            wn[c] = ea.w_norm[c * N + d0 + dd];
+            rsc[c] = ea.rs[c];
+            ip[c] = apply ? ea.inj_prev[c] : 0.0f;
+        }
+        if (apply) bo = ea.bo_prev[d0 + dd];
+    };
+    if (EARLY && mine_tok) epi_loads();
+    for (int i = t; i < T * LR; i += 32 * W) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    __syncthreads();
+    float mine[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) mine[c] = 0.0f;
+    // two tokens at a time: their 2 x 4 row sums reduced together by warp_sum8 (the same additions as the xor butterfly
+    // of each, 9 shuffles instead of 40; index 4 (k & 1) + c ends in lanes 16 (k & 1) + 4 c .. + 3), then lane k takes its 4
+#pragma unroll
+    for (int k0 = 0; k0 < T; k0 += 2) {
+        float a8[8];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int k = k0 + h;
+            if (k >= T) {
+#pragma unroll
+                for (int c = 0; c < HC; ++c) a8[4 * h + c] = 0.0f;
+                continue;
+            }
+            const float4* la = reinterpret_cast<const float4*>(lo[k] + lane * 8);
+            const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
+            const float tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            const float4 x0 = la[0], x1 = la[1];
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float b = __shfl_sync(0xffffffffu, tb, c * 8 + tj);
+                float acc = dot8u(unpack8(wa[c]), x0, x1);
+                if (lane < 8) acc += b;
+                a8[4 * h + c] = acc;
+            }
+        }
+        const float d8 = warp_sum8(a8, lane);
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float v = __shfl_sync(0xffffffffu, d8, (4 * (lane & 1) + c) << 2);
+            if ((lane >> 1) == (k0 >> 1)) mine[c] = v;
+        }
+    }
+    if (mine_tok) {
+        if (!EARLY) epi_loads();
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float x0 = rv[c];
+            if (apply) {
+                x0 = fmaf(bo, 2.0f * sigmoidf_(ip[c] / (float) HC), x0);
+                ea.R_out[c * N + d0 + dd] = x0;
+            }
+            const float x = x0 * wn[c] * rsc[c];
+            g[lane][c][dd] = x * sigmoidf_(mine[c]);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * W; i += 32 * W) {
+        const int k = i / W, col = i - k * W;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        m.a[k].mixed[d0 + col] = s / (float) HC;
+    }
+    if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<32 / W>(m, d0);   // S26 STRATA_QFUSE: 4 blocks a q8_1 group, a warp a token
+}
+
+bool up75_on();   // below
+// the activations' ring depth: fewer chunks ahead the more tokens (registers); PW 4 / 16 and PX 1 / 2 / 4 measured the same at 3 tokens
+template <int T> constexpr int hcf_px() { return T == 1 ? 8 : T == 2 ? 6 : T == 3 ? 4 : T == 4 ? 3 : 2; }
+template <int T>
+void launch_hcf_t(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+    // STRATA_HC_FAST_UP=0: the default up kernel after the fast down kernel (an A/B of the two halves)
+    static const bool up_fast = [] { const char* e = std::getenv("STRATA_HC_FAST_UP"); return e == nullptr || std::atoi(e) != 0; }();
+    const unsigned rows = (unsigned) (LR + (m.a[0].w_inject != nullptr ? HC : 0));
+    gr_down_hcf_kernel<T, 8, hcf_px<T>()><<<rows, 32, 0, st>>>(m);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+    // the epilogue's loads before the dots at 1 and 5+ tokens; at 2-4 after them (64-77 registers instead of 64-80: 4
+    // blocks an SM, all 320 resident at 3 tokens; fused_gr_bench T 2 10.6 -> 10.3 us, T 3 12.7 -> 11.6, T 4 14.1 -> 13.7)
+    if (up_fast) gr_up_hcf_kernel<T, 8, (T == 1 || T >= 5)><<<N / 8, 256, 0, st>>>(m);
+    else if (T >= 3 && up75_on()) gr_up75_kernel<T, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+    else gr_up_multi_kernel<T, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+}
+// false (nothing launched): a token count or weights the kernels do not take
+bool launch_hcf(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+    static_assert(kFusedGrMaxT == 8, "launch_hcf instantiates T = 1..8");
+    if constexpr (LR != 320 || HC != 4 || N % 8 != 0) {
+        (void) m; (void) st; (void) stamp_buf; (void) stamp_i0;
+        return false;
+    } else {
+        switch (m.T) {
+            case 1: launch_hcf_t<1>(m, st, stamp_buf, stamp_i0); return true;
+            case 2: launch_hcf_t<2>(m, st, stamp_buf, stamp_i0); return true;
+            case 3: launch_hcf_t<3>(m, st, stamp_buf, stamp_i0); return true;
+            case 4: launch_hcf_t<4>(m, st, stamp_buf, stamp_i0); return true;
+            case 5: launch_hcf_t<5>(m, st, stamp_buf, stamp_i0); return true;
+            case 6: launch_hcf_t<6>(m, st, stamp_buf, stamp_i0); return true;
+            case 7: launch_hcf_t<7>(m, st, stamp_buf, stamp_i0); return true;
+            case 8: launch_hcf_t<8>(m, st, stamp_buf, stamp_i0); return true;
+            default: return false;
+        }
+    }
+}
+#endif
+
 // the current device is Volta (sm_70): the fast norm/up is its default
 bool cur_dev_volta() {
 #if defined(__HIPCC__)
@@ -1601,7 +1815,26 @@ static int gr_r2() {
     static const int v = [] { const char* e = std::getenv("STRATA_GR_R2"); return e != nullptr ? std::atoi(e) : 2; }();
     return v == 1 || v == 2 || v == 4 ? v : 0;
 }
-void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+// STRATA_HC_FAST=1 (opt-in, port of upstream PR #7709): the down / up kernels above (gr_down_hcf_kernel /
+// gr_up_hcf_kernel) after the variant's norm.  fused_gr_check compares them bit for bit with the plain read at 1-8
+// tokens on the card and keeps the default kernels there if any output differs.
+#if !defined(__HIPCC__)
+std::atomic<int> g_hcf_ok[64];   // per device: 0 not checked, 1 differs (off), 2 checked bitwise
+int g_hcf_force = -1;            // fused_gr_set_hc_fast (tests, benchmarks): -1 = STRATA_HC_FAST
+bool hcf_wanted() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_HC_FAST"); return v != nullptr && std::atoi(v) != 0; }();
+    if (g_hcf_force >= 0) return g_hcf_force != 0;
+    return env;
+}
+bool hcf_on() {
+    if (!hcf_wanted()) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    return g_hcf_ok[dev].load(std::memory_order_relaxed) != 1;   // unchecked (a test) or checked bitwise
+}
+#endif
+void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0,
+                  bool hcf = true) {
     const int n_tok = m.T;
     const bool q8w = m.a[0].s_down != nullptr;   // STRATA_HC_REQ8: w_down / w_up hold int8 codes
 #if STRATA_GR_FAST_BUILD
@@ -1620,6 +1853,16 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     } else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
 #endif
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#if !defined(__HIPCC__)
+    // STRATA_HC_FAST=1 (opt-in): the down and up projections with more weights in flight, bitwise the default kernels
+    if (hcf && !q8w && hcf_on() && launch_hcf(m, st, stamp_buf, stamp_i0)) {
+        // BW-MEASURE: var 40 = the STRATA_HC_FAST read, n_in = N, n_out = LR
+        strata::dispatch::kernel(strata::dispatch::kHc, 40, 0, N, LR, n_tok);
+        return;
+    }
+#else
+    (void) hcf;
+#endif
     // STRATA_HC_Q8: the staged down kernel reads bf16 only, so Q8 weights take split's down kernel (the plain one)
     const bool staged = variant >= kHcStaged && m.a[0].s_down == nullptr;
     int tv = N;
@@ -2658,6 +2901,11 @@ static bool gr_fast() {
 int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
+#if !defined(__HIPCC__)
+void fused_gr_set_hc_fast(int on) { g_hcf_force = on; }
+#else
+void fused_gr_set_hc_fast(int) {}
+#endif
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
 // read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0
@@ -3125,9 +3373,19 @@ namespace {
 /// 1..8 tokens, with and without the pending write; every output of split and staged compared with the plain read's
 /// bit for bit (and the plain read's with the single-token read's).  `why[v]` gets the first difference of variant
 /// v; false if the check itself could not run.
-bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
+/// With `hcf` (CUDA, STRATA_HC_FAST=1) the fast read is compared with the plain one too: *hcf = 2 when every output
+/// agrees, 1 when one differs or the check failed (`hcf_why`), 0 when not run.
+bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* hcf = nullptr, std::string* hcf_why = nullptr) {
     constexpr int TM = kFusedGrMaxT;
-    constexpr int NV = 4;                             // sets: 0 = plain, 1 = split, 2 = staged, 3 = single-token
+    constexpr int NV = 5;                             // sets: 0 = plain, 1 = split, 2 = staged, 3 = single-token, 4 = STRATA_HC_FAST
+#if !defined(__HIPCC__)
+    const bool chkf = hcf != nullptr && hcf_wanted();
+#else
+    const bool chkf = false;
+#endif
+    if (hcf != nullptr) *hcf = chkf ? 1 : 0;
+    bool okf = true;
+    std::string wf;
     std::mt19937 rng(20260930u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<uint16_t> h_down((size_t) LR * D), h_up((size_t) D * LR), h_inj((size_t) HC * D);
@@ -3143,11 +3401,12 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
 
     const size_t n_set = (size_t) TM * (D + D + LR + HC + HC + N);   // R_out, xn, lo, rs, inject, mixed (floats)
     const size_t bytes = h_down.size() * 2 + h_up.size() * 2 + h_inj.size() * 2 +
-                         (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + NV * n_set) * 4 + 32 * 256;
+                         (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + NV * n_set) * 4 + 40 * 256;
     uint8_t* base = nullptr;
     if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
         cudaGetLastError();
         why[0] = "no room for the check (" + std::to_string(bytes >> 20) + " MiB)";
+        if (chkf && hcf_why != nullptr) *hcf_why = "the check could not run (" + why[0] + ")";
         return false;
     }
     size_t off = 0;
@@ -3230,7 +3489,14 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
                 for (int k = 0; k < T; ++k) m.a[k] = a[v][k];
                 m.xn = set[v].xn;
                 m.T = T;
-                launch_multi(m, v + 1, st, nullptr, 0);
+                launch_multi(m, v + 1, st, nullptr, 0, false);   // the default read, never the STRATA_HC_FAST one
+            }
+            if (chkf) {                                          // STRATA_HC_FAST after the staged read's norm
+                GrMulti m;
+                for (int k = 0; k < T; ++k) m.a[k] = a[4][k];
+                m.xn = set[4].xn;
+                m.T = T;
+                launch_multi(m, kHcStaged, st, nullptr, 0, true);
             }
             if (T == 1) fused_gr_read(a[3][0], st);
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
@@ -3241,7 +3507,12 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
             if (ok_variant[2] && !all_same(set[0], set[1], T, apply, why[2])) ok_variant[2] = false;
             if (ok && ok_variant[3] && !all_same(set[0], set[2], T, apply, why[3])) ok_variant[3] = false;
             if (ok && T == 1 && single_ok && !all_same(set[3], set[0], T, apply, why[1])) single_ok = false;
+            if (chkf && ok && okf && !all_same(set[0], set[4], T, apply, wf)) okf = false;
         }
+    }
+    if (chkf) {
+        *hcf = ok && okf ? 2 : 1;
+        if (hcf_why != nullptr) *hcf_why = ok ? wf : "the check could not run (" + why[0] + ")";
     }
     if (!single_ok && ok) {                            // the plain read itself disagrees with the single-token read
         why[2] = why[3] = "the plain read differs from the single-token read: " + why[1];
@@ -3275,15 +3546,36 @@ void fused_gr_check() {
     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
     const int want = env_variant();
+    int hcf = 0;
+    std::string whyf;
+    // STRATA_HC_FAST=1: used on this card only once it matched the plain read bit for bit at 1-8 tokens
+    auto hcf_verdict = [&] {
+#if !defined(__HIPCC__)
+        if (hcf == 0) return;
+        g_hcf_ok[dev].store(hcf);
+        if (hcf == 2)
+            std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_FAST=1: one-warp down blocks and 8-column up blocks; checked "
+                                 "bit for bit against the plain read at 1-%d tokens\n", dev, kFusedGrMaxT);
+        else
+            std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_FAST=1 is off here: its read differs from the plain read: "
+                                 "%s\n", dev, whyf.c_str());
+#endif
+    };
+    bool okv[4];
+    std::string why[4];
     if (want == kHcPlain) {
         g_variant[dev].store(kHcPlain);
         std::fprintf(stderr, "strata hc: CUDA%d: the hyper-connection read runs as the plain one (STRATA_HC_SPLIT=0)\n",
                      dev);
+#if !defined(__HIPCC__)
+        if (hcf_wanted()) {   // the variants are not checked here, the fast read still is
+            (void) fused_gr_selftest(okv, why, &hcf, &whyf);
+            hcf_verdict();
+        }
+#endif
         return;
     }
-    bool okv[4];
-    std::string why[4];
-    const bool ran = fused_gr_selftest(okv, why);
+    const bool ran = fused_gr_selftest(okv, why, &hcf, &whyf);
     int use = kHcPlain;
     if (want >= kHcStaged && okv[kHcStaged]) use = kHcStaged;
     else if (okv[kHcSplit]) use = kHcSplit;
@@ -3302,6 +3594,7 @@ void fused_gr_check() {
     std::fprintf(stderr, "strata hc: CUDA%d: the hyper-connection read runs as %s%s\n", dev, what[use],
                  use >= kHcSplit ? "; checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 "
                                    "for the earlier ones)" : "");
+    hcf_verdict();
 }
 
 
