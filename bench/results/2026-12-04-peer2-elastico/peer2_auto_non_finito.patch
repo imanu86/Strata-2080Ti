@@ -1,0 +1,154 @@
+diff --git a/engine/include/strata/core/peer_experts.hpp b/engine/include/strata/core/peer_experts.hpp
+index c1f163350..d6afc14e5 100644
+--- a/engine/include/strata/core/peer_experts.hpp
++++ b/engine/include/strata/core/peer_experts.hpp
+@@ -31,6 +31,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <mutex>
+@@ -302,7 +303,24 @@ public:
+     int64_t fused_steps() const { return fused_steps_; }       ///< steps (layer x group) those windows carried
+     static bool fused_hostwait();                              ///< STRATA_PEER_FUSED_HOSTWAIT=1, read once
+ 
++    // ---- STRATA_PEER2_AUTO=1 (opt-in, docs/PEER2_ELASTIC.md): the SECOND server sits out the windows it would slow down.
++    // Its card may be computing for other programs (a game), and the primary waits for its rows at every layer.  What
++    // decides is the window's own time: a few windows now and then run the other way (without the server while it is in,
++    // with it while it is out), and the two arms are compared at the same number of rows.  A window without it is a window
++    // whose ownership table is empty: no kernel is launched and the primary's wait passes at once.
++    static bool auto_env();
++    bool sitting_out() const { return au_out_; }
++
+ private:
++    bool auto_rest();                                   ///< does the window about to open run without this server?
++    void auto_note(bool with);                          ///< a window has ended: its time, and the decision
++    struct AutoArm { double ms[17] = {}; int n[17] = {}; };
++    AutoArm au_with_, au_without_;                      ///< window time (a moving average) by rows
++    bool au_out_ = false, au_rest_ = false;             ///< out of the writing; this window runs without the server
++    int au_seen_ = 0;                                   ///< windows since the start (the first ones are cold: not counted)
++    int au_T_ = 0, au_left_ = 0, au_streak_ = 0;        ///< the window's rows; windows left in the probe; windows in a row that say "change"
++    std::chrono::steady_clock::time_point au_t0_{}, au_probe_{};
++    double au_wait_s_ = 2.0;                            ///< seconds between two probes while out (doubles while it still loses)
+     void elastic_loop();                                ///< the thread
+     void elastic_stop();                                ///< ends and joins it
+     bool elastic_shrink_by(int64_t bytes, std::string& err);   ///< drops the plan's end; the lock held, no window open
+diff --git a/engine/src/core/peer_experts.cpp b/engine/src/core/peer_experts.cpp
+index 9ec091851..44355ae13 100644
+--- a/engine/src/core/peer_experts.cpp
++++ b/engine/src/core/peer_experts.cpp
+@@ -246,6 +246,68 @@ PeerExperts::~PeerExperts() { close(); }
+ // ====================================================================================================================
+ // STRATA_PEER2_ELASTIC=1 (docs/PEER2_ELASTIC.md; the rules are in the header)
+ // ====================================================================================================================
++// ---- STRATA_PEER2_AUTO=1 (the rules are in the header)
++bool PeerExperts::auto_env() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_PEER2_AUTO"); return v != nullptr && std::atoi(v) != 0; }();
++    return on;
++}
++
++bool PeerExperts::auto_rest() {
++    if (ordinal_ != 1 || !auto_env()) return false;
++    const auto now = std::chrono::steady_clock::now();
++    if (au_left_ == 0 && au_seen_ > 150) {   // time for a probe?  (the first ones come quickly: nothing can be decided before them)
++        int seen = 0;
++        for (const int n : au_without_.n) seen += n;
++        const double wait = au_out_ ? au_wait_s_ : seen < 12 ? 0.3 : 2.0;
++        if (std::chrono::duration<double>(now - au_probe_).count() >= wait) au_left_ = 3;
++    }
++    const bool probe = au_left_ > 0;
++    if (probe && --au_left_ == 0) au_probe_ = now;
++    return probe != au_out_;   // in: the probe is a window without it; out: a window with it
++}
++
++void PeerExperts::auto_note(bool with) {
++    if (ordinal_ != 1 || !auto_env() || au_T_ <= 0) return;
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - au_t0_).count();
++    if (++au_seen_ <= 150) return;   // the engine's first windows are slower whoever serves them
++    AutoArm& a = with ? au_with_ : au_without_;
++    const size_t t = (size_t) au_T_;
++    a.ms[t] = a.n[t] == 0 ? ms : a.ms[t] + (ms - a.ms[t]) * std::max(0.25, 1.0 / (a.n[t] + 1));
++    a.n[t] = std::min(a.n[t] + 1, 1000);
++    double w = 0, wo = 0, sum = 0;   // the two arms at the same rows, weighted by how much of each was seen
++    for (size_t i = 1; i < 17; ++i) {
++        const double k = std::min({au_with_.n[i], au_without_.n[i], 8});
++        if (k < 2) continue;
++        w += k * au_with_.ms[i];
++        wo += k * au_without_.ms[i];
++        sum += k;
++    }
++    if (sum < 6 || wo <= 0) return;
++    const double r = w / wo;
++    static const bool trace = std::getenv("STRATA_PEER2_AUTO_TRACE") != nullptr;
++    if (trace && au_seen_ % 40 == 0)
++        std::fprintf(stderr, "strata peer2 auto trace: %s, %.1f ms with, %.1f without (ratio %.2f), %d windows say change\n",
++                     au_out_ ? "out" : "in", w / sum, wo / sum, r, au_streak_);
++    const bool probe_end = au_left_ == 0;
++    if (!au_out_) {
++        if (!with) return;
++        au_streak_ = r > 1.15 ? au_streak_ + 1 : 0;
++        if (au_streak_ < 6) return;
++        au_out_ = true;
++        au_wait_s_ = 2.0;
++    } else {
++        if (!with || !probe_end) return;   // the verdict on a whole probe
++        if (r >= 1.05) { au_streak_ = 0; au_wait_s_ = std::min(au_wait_s_ * 1.5, 10.0); return; }
++        if (++au_streak_ < 2) { au_wait_s_ = 0.5; return; }   // a second one, soon, before it comes back
++        au_out_ = false;
++    }
++    au_streak_ = 0;
++    au_left_ = 0;
++    au_probe_ = std::chrono::steady_clock::now();
++    std::fprintf(stderr, "strata peer2 auto: GPU %d %s: %.1f ms a window with it, %.1f without\n", device_,
++                 au_out_ ? "sits out of the writing" : "is back", w / sum, wo / sum);
++}
++
+ bool PeerExperts::elastic_env() {
+     static const bool on = [] { const char* v = std::getenv("STRATA_PEER2_ELASTIC"); return v != nullptr && std::atoi(v) != 0; }();
+     return on;
+@@ -1520,6 +1582,22 @@ bool PeerExperts::fused_begin(const peer_fused::WindowHost& w, std::string& err)
+     // (2) the window's ownership (s.4): the peer computes what it holds and the primary does not; the device gets
+     // only the layers whose row changed since the last window (the swaps of adapt), from the pinned rows
+     const size_t own_n = (size_t) (n_layers_ * n_expert_);
++    au_T_ = std::min(w.T, 16);
++    au_rest_ = auto_rest();
++    au_t0_ = std::chrono::steady_clock::now();
++    if (au_rest_) {   // STRATA_PEER2_AUTO: nothing is this server's in this window, and nobody waits for it
++        std::fill(own_win_.begin(), own_win_.end(), kNotResident);
++        store_u32(h_abort_, 0);
++        store_u32(h_err_, 0);
++        store_u32(h_flag_out_, UINT32_MAX);
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        step_ = 0;
++        win_steps_ = steps;
++        win_G_ = w.G;
++        win_lb_ = w.lb;
++        window_open_ = true;
++        return true;
++    }
+     if (other_res_fused_ == nullptr) {
+         for (size_t i = 0; i < own_n; ++i)
+             own_win_[i] = (res_[i] >= 0 && (host_res_fused_ == nullptr || host_res_fused_[i] < 0)) ? res_[i] : kNotResident;
+@@ -1621,6 +1699,12 @@ bool PeerExperts::fused_begin(const peer_fused::WindowHost& w, std::string& err)
+ bool PeerExperts::fused_end(std::string& err) {
+     using namespace peer_fused;
+     if (!fused_on_) return true;
++    if (au_rest_) {   // STRATA_PEER2_AUTO: no kernel ran
++        au_rest_ = false;
++        if (window_open_) auto_note(false);
++        window_open_ = false;
++        return true;
++    }
+     const bool was_open = window_open_;
+     // (s.11.1: with the skip the kernel may be a few empty steps behind the primary's sync: a busy 500 us first)
+     const cudaError_t e = fused_drain(5.0, skip_ ? 0.0005 : 0.0);
+@@ -1671,6 +1755,7 @@ bool PeerExperts::fused_end(std::string& err) {
+         spans_us_.push_back(us);
+         span_us_total += us;
+     }
++    auto_note(true);
+     return true;
+ }
+ 
