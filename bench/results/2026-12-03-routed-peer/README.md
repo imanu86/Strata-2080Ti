@@ -2,7 +2,8 @@
 
 Ramo `lab/routed-peer` (base: Daily 4c, 9a610f59), compilato con `compila.cmd`. Stessa configurazione del Daily, stesso binario,
 switch spenti o accesi, bracci in ordine a specchio, due caricamenti del motore per braccio (`confronta.py`). Temperatura 0,
-ragionamento spento. La 3060 disegnava anche lo schermo (Antigravity e Chrome aperti): i tempi di scrittura hanno rumore.
+ragionamento spento. **Correzione del 04/12: in tutte queste corse il secondo server (3060) non si era
+aperto per mancanza di VRAM, quindi le schede al lavoro erano due, non tre.** La 3060 disegnava anche lo schermo (Antigravity e Chrome aperti): i tempi di scrittura hanno rumore.
 
 ## ROUTED_STREAM=2: la rilettura dei turni
 

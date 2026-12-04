@@ -1,0 +1,46 @@
+blocca1 | chat: scrive 110.6  ttft>=1000 3.32 (6)  ttft<1000 2.45  turno0 11.41 | 4096 legge 934 scrive 110.1 (103-117) | 32768 legge 1422 scrive 115.0 (111-122)
+blocca2 | chat: scrive 111.3  ttft>=1000 3.36 (6)  ttft<1000 2.48  turno0 11.22 | 4096 legge 930 scrive 109.4 (103-118) | 32768 legge 1418 scrive 116.3 (113-122)
+daily1 | chat: scrive 109.5  ttft>=1000 3.97 (6)  ttft<1000 2.49  turno0 9.14 | 4096 legge 1002 scrive 106.0 (104-108) | 32768 legge 1492 scrive 106.8 (105-111)
+daily2 | chat: scrive 109.7  ttft>=1000 3.93 (6)  ttft<1000 2.48  turno0 9.90 | 4096 legge 997 scrive 110.0 (105-116) | 32768 legge 1505 scrive 102.6 (100-109)
+due1 | chat: scrive 115.6  ttft>=1000 3.26 (6)  ttft<1000 2.41  turno0 11.26 | 4096 legge 935 scrive 106.2 (106-112) | 32768 legge 1424 scrive 114.3 (112-115)
+due2 | chat: scrive 109.6  ttft>=1000 3.27 (6)  ttft<1000 2.42  turno0 11.12 | 4096 legge 937 scrive 111.4 (103-116) | 32768 legge 1434 scrive 113.5 (109-114)
+nuovo1 | chat: scrive 108.8  ttft>=1000 3.29 (6)  ttft<1000 2.40  turno0 11.10 | 4096 legge 936 scrive 103.2 (100-111) | 32768 legge 1409 scrive 107.9 (106-110)
+nuovo2 | chat: scrive 111.8  ttft>=1000 3.31 (6)  ttft<1000 2.45  turno0 12.42 | 4096 legge 929 scrive 104.6 (102-109) | 32768 legge 1400 scrive 108.5 (106-111)
+sw1 | chat: scrive 94.6  ttft>=1000 4.21 (6)  ttft<1000 2.43  turno0 12.00 | 4096 legge 911 scrive 106.3 (104-109) | 32768 legge 1256 scrive 107.6 (107-111)
+blocca1 blocca2 testi uguali 10 /10
+blocca1 daily1 testi uguali 0 /10
+blocca1 daily2 testi uguali 0 /10
+blocca1 due1 testi uguali 1 /10
+blocca1 due2 testi uguali 0 /10
+blocca1 nuovo1 testi uguali 0 /10
+blocca1 nuovo2 testi uguali 1 /10
+blocca1 sw1 testi uguali 0 /10
+blocca2 daily1 testi uguali 0 /10
+blocca2 daily2 testi uguali 0 /10
+blocca2 due1 testi uguali 1 /10
+blocca2 due2 testi uguali 0 /10
+blocca2 nuovo1 testi uguali 0 /10
+blocca2 nuovo2 testi uguali 1 /10
+blocca2 sw1 testi uguali 0 /10
+daily1 daily2 testi uguali 10 /10
+daily1 due1 testi uguali 1 /10
+daily1 due2 testi uguali 0 /10
+daily1 nuovo1 testi uguali 1 /10
+daily1 nuovo2 testi uguali 1 /10
+daily1 sw1 testi uguali 0 /10
+daily2 due1 testi uguali 1 /10
+daily2 due2 testi uguali 0 /10
+daily2 nuovo1 testi uguali 1 /10
+daily2 nuovo2 testi uguali 1 /10
+daily2 sw1 testi uguali 0 /10
+due1 due2 testi uguali 0 /10
+due1 nuovo1 testi uguali 8 /10
+due1 nuovo2 testi uguali 10 /10
+due1 sw1 testi uguali 1 /10
+due2 nuovo1 testi uguali 0 /10
+due2 nuovo2 testi uguali 0 /10
+due2 sw1 testi uguali 0 /10
+nuovo1 nuovo2 testi uguali 8 /10
+nuovo1 sw1 testi uguali 0 /10
+nuovo2 sw1 testi uguali 1 /10
+
