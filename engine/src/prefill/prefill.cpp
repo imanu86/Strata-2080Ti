@@ -3772,7 +3772,8 @@ bool Prefill::set_peer2(core::PeerExperts* peer, std::string& err) {
     m.pp2.reset();
     if (peer == nullptr || !peer->valid()) return true;
     if (!peer2_prefill_env()) return true;
-    if (!mmq_plan().any) { err = "prefill second server: needs the MMQ prompt path"; return false; }
+    // (its share reads MMQ's per-row copy of the activations: an engine without MMQ, upstream since 0.2.16, has none)
+    if (!mmq::built() || !mmq_plan().any) { err = "prefill second server: needs the MMQ prompt path"; return false; }
     if (m.T_max < stream_all_min()) { err = "prefill second server: the chunk is below the streamed read (stream_all_min): nothing to send it"; return false; }
     if (m.device == peer->device()) { err = "prefill second server: its card is this stage's own"; return false; }
     {   // NVFP4 (per-expert scales, FP4 rows) and APR (the rotation) are what set_peer refuses too
