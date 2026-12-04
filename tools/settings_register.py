@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""The settings register: every STRATA_* environment setting the engine reads, in one file (data/settings-register.json).
+"""The settings register: every STRATA_* environment setting the engine reads, in one file (terminal/data/settings-register.json).
 
-    python tools/settings_register.py             # regenerate data/settings-register.json (keeps the hand-kept fields)
+    python tools/settings_register.py             # regenerate terminal/data/settings-register.json (keeps the hand-kept fields)
     python tools/settings_register.py --check     # scan only; print what is missing from / extra in the register; exit 1 on a difference
     python tools/settings_register.py --names     # print the names the engine reads, one per line
     python tools/settings_register.py --no-git    # regenerate without the git history fields (fast)
     python tools/settings_register.py --docs      # write docs/SETTINGS.md from the register
 
 What counts as "the engine reads it": the name is the string literal argument of a ``getenv`` call or of one of the engine's env
-helpers (``env_on``, ``env_int``, ``pipe_dbg_env`` ...) in src/, include/, metal/src/ or sycl/src/. Calls that write or remove a
+helpers (``env_on``, ``env_int``, ``pipe_dbg_env`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
 variable (``_putenv_s``, ``put_env``, ``set_env``, ``unset_env``) are not reads; they are listed as ``engine_sets``.
 
 Automatic fields (rebuilt on every run): backends, reads, parse, code_default, default_state, engine_sets, launch_sets, launch_reads,
 doc_mentions, first/last commit and the first release that has the name.
 
 Hand-kept fields (copied over from the old file on every run, never written by the scan): status, owner, note, retire_after, retired_in.
+
+Beside ``settings`` the register has ``launch_settings``: the options of a model family that are NOT an engine environment variable (command-line flags of
+`strata launch` / setup.py, the engine flags the launcher passes, and the environment variables only Python reads), kept by hand.  Each entry names where it is defined
+(``where``: file -> the text that must be in it) and ``launch_setting_problems()`` checks that, so an entry cannot outlive its code.  Today: Ling-3.2-Air.
 ``status`` is one of STATUSES below. A new name comes in with status "" and the test refuses an empty status until somebody sets it.
 
 Only the standard library is used.
@@ -31,17 +35,19 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REGISTER = ROOT / "data" / "settings-register.json"
+REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
-ENGINE_DIRS = ("src", "include", "metal/src", "sycl/src")
-LAUNCH_PATHS = ("strata_control", "strata_cli", "setup.py", "apps/host/server", "serve")
+ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
+LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
 SKIP_PARTS = ("node_modules", "/tests/", "/test/", "__pycache__")
 
 STATUSES = ("default", "rollback", "opt-in", "research", "retire-candidate", "unsure", "retired")
 HAND_FIELDS = ("status", "owner", "note", "retire_after", "retired_in")
+LAUNCH_KEY = "launch_settings"
+LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
@@ -195,9 +201,9 @@ def _pp_states(lines):
 
 def _backend_of(path: str, flavours: set[str]) -> list[str]:
     p = path
-    if p.startswith("sycl/src"):
+    if p.startswith("engine/sycl/src") or "/sycl/" in p:   # the Inkling 2 Mini and Hy4-Flash SYCL engines live under engine/src/<model>/sycl/
         return ["sycl"]
-    if p.startswith("metal/src"):
+    if p.startswith("engine/metal/src") or "/metal/" in p:
         return ["metal"]
     if "/cpu/" in p or p.endswith(("_cpu.cpp", "_cpu.hpp")):
         return ["cpu"]
@@ -353,7 +359,7 @@ _SET_PATTERNS = [
 
 def _is_test(rel: str) -> bool:
     b = os.path.basename(rel)
-    return (b.startswith("test_") or b.endswith(("_test.py", ".test.mjs", ".test.js", ".spec.mjs")) or b == "conftest.py"
+    return (b.startswith("test_") or b.endswith(("_test.py", ".test.mjs", ".test.js", ".spec.mjs")) or b == "terminal/conftest.py"
             or any(s in "/" + rel for s in SKIP_PARTS))
 
 
@@ -397,7 +403,7 @@ def scan_launch(names):
 
 # ---------------------------------------------------------------- engine default tables
 
-DEFAULT_TABLE_FILES = ("src/core/arch_defaults.cpp", "src/core/nv_defaults.cpp", "src/core/amd_community.cpp", "src/core/gfx12_extra.cpp",
+DEFAULT_TABLE_FILES = ("engine/src/core/arch_defaults.cpp", "engine/src/core/nv_defaults.cpp", "src/core/amd_community.cpp", "src/core/gfx12_extra.cpp",
                        "src/core/defaults_026.cpp")
 
 
@@ -540,12 +546,12 @@ def render_page(entries):
     out = [
         "# Engine settings",
         "",
-        "<!-- Generated from data/settings-register.json by tools/settings_register.py --docs. Do not edit by hand; change the register. -->",
+        "<!-- Generated from terminal/data/settings-register.json by tools/settings_register.py --docs. Do not edit by hand; change the register. -->",
         "",
         "The engine reads its settings from environment variables whose names start with `STRATA_`. The Terminal and the app choose what",
         "your hardware needs, so most people never set one. This page lists the ones meant for people: switches that are off until you",
         "turn them on, and switches that take a newer default back to the earlier behaviour. The other settings are for measuring and",
-        "debugging and are kept in `data/settings-register.json`.",
+        "debugging and are kept in `terminal/data/settings-register.json`.",
         "",
         "A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`",
         "puts it in the model's run configuration.",
@@ -571,6 +577,21 @@ def render_page(entries):
     ]
     for e in roll:
         out.append(f"| `{e['name']}` | {_kind(e)} | {_where(e)} | {e.get('since') or '-'} | {_doc_links(e)} |")
+    ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
+    if ling:
+        out += [
+            "",
+            f"## Ling-3.2-Air options ({len(ling)})",
+            "",
+            "These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,",
+            "except the thinking default (off) and the memory tier (chosen for your computer when you say `auto`).",
+            "",
+            "| Option | What it does | Kind | Status |",
+            "|---|---|---|---|",
+        ]
+        for e in ling:
+            out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")      # (a pipe would end the table cell)
+        out.append("")
     out.append("")
     return "\n".join(out)
 
@@ -640,7 +661,47 @@ def build(with_git=True):
         if nm not in names and o.get("status") == "retired" and o.get("retired_in"):
             entries.append(o)
     entries.sort(key=lambda e: e["name"])
-    return {"version": 1, "scanned": list(ENGINE_DIRS), "launch": list(LAUNCH_PATHS), "statuses": list(STATUSES), "settings": entries}
+    doc = {"version": 1, "scanned": list(ENGINE_DIRS), "launch": list(LAUNCH_PATHS), "statuses": list(STATUSES), "settings": entries}
+    kept = launch_settings()                                      # hand-kept: never written by the scan
+    if kept:
+        doc[LAUNCH_KEY] = kept
+    return doc
+
+
+def launch_settings(doc=None) -> list[dict]:
+    """The hand-kept `launch_settings` entries of the register (flags and Python-side variables of a model family)."""
+    if doc is None:
+        doc = json.loads(REGISTER.read_text(encoding="utf-8")) if REGISTER.exists() else {}
+    return list(doc.get(LAUNCH_KEY) or [])
+
+
+def launch_setting_problems(entries=None) -> list[str]:
+    """What is wrong with the `launch_settings` entries: a missing field, an unknown kind or status, a retire-candidate / unsure entry with no note, or a `where` whose file does not
+    contain its text (the flag or variable is not defined there any more)."""
+    problems = []
+    seen = set()
+    for e in launch_settings() if entries is None else entries:
+        name = e.get("name", "?")
+        key = (name, e.get("kind"), e.get("family"))
+        if key in seen:
+            problems.append(f"{name}: listed twice")
+        seen.add(key)
+        for f in ("name", "kind", "family", "status", "note", "where"):
+            if not e.get(f):
+                problems.append(f"{name}: no {f}")
+        if e.get("kind") not in LAUNCH_KINDS:
+            problems.append(f"{name}: kind {e.get('kind')!r} is not one of {', '.join(LAUNCH_KINDS)}")
+        if e.get("status") not in STATUSES:
+            problems.append(f"{name}: status {e.get('status')!r} is not one of {', '.join(STATUSES)}")
+        for rel, text in (e.get("where") or {}).items():
+            path = ROOT / rel
+            try:
+                found = text in path.read_text(encoding="utf-8")
+            except OSError:
+                found = False
+            if not found:
+                problems.append(f"{name}: {rel} does not contain {text!r}")
+    return problems
 
 
 def write(doc):
@@ -668,7 +729,10 @@ def main(argv=None):
             print("not in the register:", n)
         for n in extra:
             print("in the register, not read by the engine:", n)
-        return 1 if (missing or extra) else 0
+        bad = launch_setting_problems()
+        for line in bad:
+            print("launch_settings:", line)
+        return 1 if (missing or extra or bad) else 0
     if a.docs:
         entries = json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]
         (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")

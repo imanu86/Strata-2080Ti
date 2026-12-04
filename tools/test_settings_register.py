@@ -1,4 +1,4 @@
-"""The settings register must list exactly the STRATA_* settings the engine reads (tools/settings_register.py, data/settings-register.json).
+"""The settings register must list exactly the STRATA_* settings the engine reads (tools/settings_register.py, terminal/data/settings-register.json).
 
 Fails when
   * the engine reads a setting that is not in the register (add it: python tools/settings_register.py, then set its status);
@@ -33,7 +33,7 @@ class SettingsRegister(unittest.TestCase):
 
     def test_engine_reads_nothing_unregistered(self):
         missing = sorted(self.engine - self.registered)
-        self.assertEqual(missing, [], "the engine reads settings that are not in data/settings-register.json "
+        self.assertEqual(missing, [], "the engine reads settings that are not in terminal/data/settings-register.json "
                                       "(run python tools/settings_register.py and give each a status): " + ", ".join(missing[:20]))
 
     def test_register_has_no_orphans(self):
@@ -70,6 +70,44 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("STRATA_HIPBLASLT_TUNING", self.engine)
         self.assertIn("STRATA_KVA", self.engine)
         self.assertGreater(len(self.engine), 900)
+
+
+class LaunchSettings(unittest.TestCase):
+    """The hand-kept launch_settings of a model family (Ling-3.2-Air): every flag and Python-side variable the family adds is in the register, and each is still defined where it says."""
+
+    def test_entries_are_whole_and_still_defined(self):
+        self.assertEqual(sr.launch_setting_problems(), [])
+
+    def test_ling_options_are_all_there(self):
+        names = {e["name"] for e in sr.launch_settings() if e.get("family") == "ling-3.2-air"}
+        for want in ("--thinking on|off", "--tier auto|A|B|C", "--vram-budget-gib N", "--ram-budget-gib N", "--turbo-ssd", "--cpu-coexec N", "--mtp auto/on/off", "--map-experts",
+                     "STRATA_LING32_SOURCE", "STRATA_LING32_SHOW"):
+            self.assertIn(want, names)
+        self.assertFalse([n for n in names if "dfly" in n.lower()])                       # no DFly for Ling
+
+    def test_every_ling_flag_of_the_launcher_is_registered(self):
+        import re
+        cmd = (sr.ROOT / "terminal" / "strata_cli" / "launch" / "cmd.py").read_text(encoding="utf-8")
+        flags = set(re.findall(r'add_argument\("(--[a-z0-9-]+)"', cmd))
+        text = " ".join(e["name"] for e in sr.launch_settings())
+        for flag in ("--thinking", "--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--cpu-coexec"):
+            self.assertIn(flag, flags)
+            self.assertIn(flag, text)
+
+    def test_a_dead_entry_is_caught(self):
+        bad = sr.launch_setting_problems([{"name": "--gone", "kind": "launcher-flag", "family": "x", "status": "opt-in", "note": "n", "where": {"terminal/setup.py": "--no-such-flag-anywhere"}}])
+        self.assertEqual(len(bad), 1)
+        self.assertIn("does not contain", bad[0])
+        self.assertTrue(sr.launch_setting_problems([{"name": "x"}]))
+
+    def test_the_scan_keeps_them(self):
+        doc = sr.build(with_git=False)
+        self.assertEqual(doc[sr.LAUNCH_KEY], sr.launch_settings())
+
+    def test_the_page_names_the_ling_options(self):
+        page = sr.render_page(_register())
+        self.assertIn("## Ling-3.2-Air options", page)
+        self.assertIn("--turbo-ssd", page)
 
 
 if __name__ == "__main__":
