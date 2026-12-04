@@ -26,6 +26,6 @@ Configurazione del Daily (riserva 3000), che senza la variabile in quelle condiz
 | Altri 6,5 GB occupati mentre scrive, legge un prompt da 18K e sta fermo | 1895 | 100-102 t/s |
 | Programmi chiusi, entro 60 s | 4483 | 111 t/s |
 
-Nessun errore e nessuna richiesta fallita. La prova e' breve (10 minuti). Con il carico piu' pesante (Godot che disegna) una corsa ha scritto a
-56-58 t/s: li' la 3060 e' contesa anche come calcolo, non solo come memoria. A riposo restano liberi circa 1,5 GB, piu' dei 600 chiesti:
+Nessun errore e nessuna richiesta fallita. La prova e' breve (10 minuti). Nella prima prova due corse hanno scritto a
+56-58 t/s mentre un altro programma teneva occupata la scheda (probabilmente Godot, non registrato in quel momento). A riposo restano liberi circa 1,5 GB, piu' dei 600 chiesti:
 il conto usa il valore piu' basso tra quello della scheda e quello che Windows concede al processo.
