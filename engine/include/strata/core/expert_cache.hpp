@@ -79,6 +79,9 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// card STRATA_VRAM_FREE=device (opt-in) takes the smaller of that and NVML's figure for the whole card: under WDDM
 /// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
 size_t device_free_bytes();
+/// The current device's free VRAM for the WHOLE card, whatever STRATA_VRAM_FREE says: NVML's figure where the build can ask
+/// it (Windows: cudaMemGetInfo answers for this process only there), else cudaMemGetInfo's.  0 when neither answers.
+size_t device_free_wide();
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };

@@ -14523,6 +14523,8 @@ int main(int argc, char** argv) {
                                      err.c_str(), primary_device);
                         err.clear();
                         (void) cudaGetLastError();
+                    } else {
+                        peer2.set_prompt_reads(true);
                     }
                     if (ep_stage) {
                         const strata::core::OnDevice on(ep_stage->dev);
@@ -14531,6 +14533,8 @@ int main(int argc, char** argv) {
                                          err.c_str(), ep_stage->dev);
                             err.clear();
                             (void) cudaGetLastError();
+                        } else {
+                            peer2.set_prompt_reads(true);
                         }
                     }
                 }
@@ -18461,6 +18465,7 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        if (o.batch <= 0) peer2.elastic_start();   // STRATA_PEER2_ELASTIC: everything is allocated (batch windows are not its safe points)
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -20628,6 +20633,8 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            // STRATA_PEER2_ELASTIC: the second server's tier is resized by its own thread only between requests (docs/PEER2_ELASTIC.md)
+            std::unique_lock<std::mutex> el2_busy = peer2.elastic_busy();
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -23341,6 +23348,15 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
+                    struct Peer2Gap {   // STRATA_PEER2_ELASTIC: a prompt read uses no slot of the second server: its tier may shrink meanwhile
+                        strata::core::PeerExperts& p;
+                        std::unique_lock<std::mutex>& l;
+                        const bool had;
+                        Peer2Gap(strata::core::PeerExperts& p_, std::unique_lock<std::mutex>& l_) : p(p_), l(l_), had(l_.owns_lock() && !p_.prompt_reads()) {
+                            if (had) { p.elastic_prompt(true); l.unlock(); }
+                        }
+                        ~Peer2Gap() { if (had) { l.lock(); p.elastic_prompt(false); } }
+                    } peer2_gap(peer2, el2_busy);
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     ep_inc_from = ep_inc_to = -1;   // tappa 4c: nothing of this read has crossed yet
@@ -23897,7 +23913,7 @@ int main(int argc, char** argv) {
             // --elastic: the cache follows the VRAM before the prompt borrows its tail (nothing is lent yet)
             {
                 std::string ee;
-                if (!elastic_step(true, ee)) {
+                if (!elastic_step(true, ee) || !peer2.elastic_tick(ee)) {
                     std::printf("ERR %s\n", ee.c_str());
                     return 1;
                 }
@@ -26349,7 +26365,7 @@ int main(int argc, char** argv) {
                 // --elastic: the cache's step, after the round's timing is recorded (the draft policy reads it)
                 {
                     std::string ee;
-                    if (!elastic_step(false, ee)) {
+                    if (!elastic_step(false, ee) || !peer2.elastic_tick(ee)) {
                         std::printf("ERR %s\n", ee.c_str());
                         return 1;
                     }

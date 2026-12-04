@@ -1,0 +1,60 @@
+07:59:02 prima: libera 8823 MiB
+08:03:53 [avvio] libera 1024 MiB
+08:03:53    strata peer2 elastic: GPU 2: on: 4587 of 4739 planned experts on the card (7.53 GiB), keeps 600 MiB of the card free (586 MiB now)
+08:03:53    strata peer2 elastic: GPU 2: 597 MiB free: -42 experts -> 4545, 7.46 GiB
+08:03:56 riscalda: primo 0.21s scrive 75.9 t/s, 200 token, testo a69ac79d
+08:04:00 riposo 1: primo 0.09s scrive 97.3 t/s, 400 token, testo e9d8fd46
+08:04:45 [dopo 45 s fermo] libera 823 MiB
+08:04:45    strata peer2 elastic: GPU 2: -127 experts while writing -> 4418, 7.26 GiB
+08:04:45    strata peer2 elastic: GPU 2: -42 experts while writing -> 4376, 7.19 GiB
+08:04:45    strata peer2 elastic: GPU 2: 599 MiB free: -39 experts -> 4337, 7.13 GiB
+08:04:45    strata peer2 elastic: GPU 2: 366 MiB free: -178 experts -> 4159, 6.84 GiB
+08:04:45    strata peer2 elastic: GPU 2: 439 MiB free: -133 experts -> 4026, 6.62 GiB
+08:04:45    strata peer2 elastic: GPU 2: 465 MiB free: -122 experts -> 3904, 6.42 GiB
+08:04:45    strata peer2 elastic: GPU 2: 496 MiB free: -102 experts -> 3802, 6.26 GiB
+08:04:45    strata peer2 elastic: GPU 2: 485 MiB free: -106 experts -> 3696, 6.08 GiB
+08:04:45    strata peer2 elastic: GPU 2: 581 MiB free: -51 experts -> 3645, 6.00 GiB
+08:04:45    strata peer2 elastic: GPU 2: 547 MiB free: -71 experts -> 3574, 5.89 GiB
+08:04:45    strata peer2 elastic: GPU 2: 538 MiB free: -77 experts -> 3497, 5.76 GiB
+08:04:45    strata peer2 elastic: GPU 2: 554 MiB free: -66 experts -> 3431, 5.66 GiB
+08:04:45    strata peer2 elastic: GPU 2: 340 MiB free: -193 experts -> 3238, 5.34 GiB
+08:04:45    strata peer2 elastic: GPU 2: 504 MiB free: -86 experts -> 3152, 5.18 GiB
+08:04:45    strata peer2 elastic: GPU 2: 492 MiB free: -84 experts -> 3068, 5.01 GiB
+08:04:45    strata peer2 elastic: GPU 2: 572 MiB free: -43 experts -> 3025, 4.92 GiB
+08:04:45    strata peer2 elastic: GPU 2: 553 MiB free: -63 experts -> 2962, 4.81 GiB
+08:04:53 piena: primo 0.39s scrive 56.3 t/s, 400 token, testo 70115cd1
+08:04:53 == 1. carico mentre SCRIVE (3 GiB)
+08:05:00    occupante: presi 3072 MiB
+08:05:12 sotto carico: primo 0.10s scrive 57.7 t/s, 1093 token, testo a3a9a5b6
+08:05:12 [scrittura] libera 3068 MiB
+08:05:12    strata peer2 elastic: GPU 2: -67 experts while writing -> 2895, 4.72 GiB
+08:05:12    strata peer2 elastic: GPU 2: -286 experts while writing -> 2609, 4.18 GiB
+08:05:12    strata peer2 elastic: GPU 2: -31 experts while writing -> 2578, 4.12 GiB
+08:05:12    strata peer2 elastic: GPU 2: -55 experts while writing -> 2523, 4.01 GiB
+08:05:12    strata peer2 elastic: GPU 2: -54 experts while writing -> 2469, 3.91 GiB
+08:05:12    strata peer2 elastic: GPU 2: -154 experts while writing -> 2315, 3.67 GiB
+08:05:12    strata peer2 elastic: GPU 2: -169 experts while writing -> 2146, 3.40 GiB
+08:05:12    strata peer2 elastic: GPU 2: -251 experts while writing -> 1895, 3.05 GiB
+08:05:16 col carico: primo 0.10s scrive 102.5 t/s, 400 token, testo 73e67e83
+08:05:16 == 2. altro carico mentre LEGGE un prompt lungo (2 GiB)
+08:05:20    occupante: presi 2048 MiB
+08:05:23 [lettura] libera 1196 MiB
+08:05:35 prompt lungo: 18353 token, primo 17.4s, 100 token: 'This text provides a technical overview of the **Strata** engine, a local LLM se'
+08:05:35 == 3. carico a riposo (1,5 GiB)
+08:05:36    occupante: presi 1536 MiB
+08:05:39 [riposo] libera 888 MiB
+08:05:44 tutto occupato: primo 0.65s scrive 100.4 t/s, 400 token, testo 69bc5b75
+08:05:44 == 4. i programmi si chiudono
+08:06:04 [ricresce] libera 3106 MiB
+08:06:04    strata peer2 elastic: GPU 2: +639 experts -> 2534 of 4739, 4.03 GiB; 5199 MiB free
+08:06:04    strata peer2 elastic: GPU 2: +536 experts -> 3070 of 4739, 5.02 GiB; 4175 MiB free
+08:06:04    strata peer2 elastic: GPU 2: +578 experts -> 3648 of 4739, 6.01 GiB; 3022 MiB free
+08:06:24 [ricresce] libera 1849 MiB
+08:06:24    strata peer2 elastic: GPU 2: +607 experts -> 4255 of 4739, 6.99 GiB; 1310 MiB free
+08:06:24    strata peer2 elastic: GPU 2: +189 experts -> 4444 of 4739, 7.30 GiB; 894 MiB free
+08:06:44 [ricresce] libera 1805 MiB
+08:06:44    strata peer2 elastic: GPU 2: +39 experts -> 4483 of 4739, 7.36 GiB; 868 MiB free
+08:07:04 [ricresce] libera 1794 MiB
+08:07:08 alla fine: primo 0.41s scrive 110.8 t/s, 400 token, testo 211d37f6
+08:07:08 esito: OK
+08:07:14 == coda finita

@@ -175,6 +175,16 @@ size_t device_free_bytes() {
     return free_b;
 }
 
+size_t device_free_wide() {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); free_b = 0; }
+#if defined(STRATA_EC_NVML_FREE)
+    size_t nvml_b = 0;
+    if (nvml_device_free(nvml_b)) free_b = free_b > 0 ? std::min(free_b, nvml_b) : nvml_b;
+#endif
+    return free_b;
+}
+
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");

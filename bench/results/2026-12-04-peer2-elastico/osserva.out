@@ -1,0 +1,31 @@
+08:08:43 prima: libera 9699 MiB
+08:11:24 [avvio] libera 1582 MiB
+08:11:24    strata peer2 elastic: GPU 2: on: 4739 of 4739 planned experts on the card (7.77 GiB), keeps 600 MiB of the card free (343 MiB now)
+08:11:24    strata peer2 elastic: GPU 2: 354 MiB free: -187 experts -> 4552, 7.47 GiB
+08:11:27 riscalda: primo 0.34s scrive 84.6 t/s, 200 token, testo c04dbdb8
+08:11:30 riposo 1: primo 0.08s scrive 107.5 t/s, 400 token, testo 2c6bf8b8
+08:12:15 [dopo 45 s fermo] libera 1581 MiB
+08:12:20 piena: primo 0.37s scrive 104.9 t/s, 400 token, testo 73e67e83
+08:12:40 [riposo] libera 1580 MiB
+08:12:44 prova: primo 0.42s scrive 107.1 t/s, 400 token, testo 64cc4158
+08:13:04 [riposo] libera 1562 MiB
+08:13:08 prova: primo 0.34s scrive 103.5 t/s, 400 token, testo f461750a
+08:13:28 [riposo] libera 1592 MiB
+08:13:32 prova: primo 0.38s scrive 106.5 t/s, 400 token, testo 9634d342
+08:13:52 [riposo] libera 1566 MiB
+08:13:56 prova: primo 0.43s scrive 108.1 t/s, 400 token, testo bbcec7f9
+08:14:16 [riposo] libera 1210 MiB
+08:14:16    strata peer2 elastic: GPU 2: 576 MiB free: -55 experts -> 4497, 7.38 GiB
+08:14:16    strata peer2 elastic: GPU 2: 491 MiB free: -107 experts -> 4390, 7.21 GiB
+08:14:16    strata peer2 elastic: GPU 2: 385 MiB free: -167 experts -> 4223, 6.94 GiB
+08:14:16    strata peer2 elastic: GPU 2: 388 MiB free: -162 experts -> 4061, 6.67 GiB
+08:14:16    strata peer2 elastic: GPU 2: 449 MiB free: -132 experts -> 3929, 6.46 GiB
+08:14:16    strata peer2 elastic: GPU 2: 384 MiB free: -170 experts -> 3759, 6.19 GiB
+08:14:16    strata peer2 elastic: GPU 2: 389 MiB free: -166 experts -> 3593, 5.92 GiB
+08:14:16    strata peer2 elastic: GPU 2: 448 MiB free: -129 experts -> 3464, 5.71 GiB
+08:14:16    strata peer2 elastic: GPU 2: 389 MiB free: -166 experts -> 3298, 5.44 GiB
+08:14:16    strata peer2 elastic: GPU 2: 384 MiB free: -157 experts -> 3141, 5.16 GiB
+08:14:16    strata peer2 elastic: GPU 2: 273 MiB free: -199 experts -> 2942, 4.78 GiB
+08:14:21 prova: primo 0.47s scrive 98.9 t/s, 400 token, testo 0d87f7d8
+08:14:21 esito: OK
+08:14:27 == coda finita

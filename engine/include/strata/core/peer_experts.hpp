@@ -31,8 +31,11 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -169,6 +172,30 @@ public:
     /// cache's queue, not on these streams).
     bool quiesce(std::string& err);
 
+    // ---- STRATA_PEER2_ELASTIC=1 (opt-in, docs/PEER2_ELASTIC.md): the SECOND server's tier follows the card's load.  Its
+    // card may drive the desktop, where other programs take VRAM and give it back: the tier is the first `live` pairs of a
+    // fixed plan (rank order, hottest first), in a reserved address range backed by 64 MiB chunks.  Short of free VRAM the
+    // plan's END leaves the card (those pairs run from RAM again); with room that holds it comes back.  Slots never move.
+    // A thread reads the whole card's free VRAM.  It resizes by itself only while it holds `elastic_busy()`'s mutex, i.e.
+    // between requests (and, shrinking only, while a prompt is read); inside a request the decode's safe point does it
+    // (elastic_tick), so no residency answer ever changes between has() and launch().
+    /// STRATA_PEER2_ELASTIC=1, read once.
+    static bool elastic_env();
+    bool elastic_on() const { return el_on_; }
+    /// Starts the thread (serve, once everything is allocated).  No-op when off.
+    void elastic_start();
+    /// The request thread holds this from the request's line to its end.  An empty lock when off.
+    std::unique_lock<std::mutex> elastic_busy() {
+        return el_on_ ? std::unique_lock<std::mutex>(el_mu_) : std::unique_lock<std::mutex>();
+    }
+    /// A prompt is being read, which uses no slot of this tier: the caller gives the lock back meanwhile and the thread may shrink.
+    void elastic_prompt(bool on) { el_prompt_.store(on, std::memory_order_release); }
+    /// Set when a prompt path reads this tier's slots too (STRATA_PEER2_PREFILL): the lock then stays held through a read.
+    void set_prompt_reads(bool on) { prompt_reads_ = on; }
+    bool prompt_reads() const { return prompt_reads_; }
+    /// The decode's safe point (no window open, the lock held): gives back what the thread asked for.  One atomic load otherwise.
+    bool elastic_tick(std::string& err);
+
     /// Starts the peer's share of one layer: the entries i with kind[i] == `mine` (2 for the first server, 3 for the
     /// second: the pool's kind codes) (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
@@ -276,6 +303,24 @@ public:
     static bool fused_hostwait();                              ///< STRATA_PEER_FUSED_HOSTWAIT=1, read once
 
 private:
+    void elastic_loop();                                ///< the thread
+    void elastic_stop();                                ///< ends and joins it
+    bool elastic_shrink_by(int64_t bytes, std::string& err);   ///< drops the plan's end; the lock held, no window open
+    bool elastic_grow_by(int64_t bytes, std::string& err);     ///< maps and fills the next pairs of the plan; the lock held
+    int64_t elastic_free() const;                       ///< the whole card's free VRAM
+    bool el_on_ = false;
+    bool prompt_reads_ = false;
+    std::vector<std::pair<int32_t, int32_t>> el_plan_;  ///< slot -> (layer, expert), for every slot the tier may ever have
+    std::vector<int64_t> el_bytes_;                     ///< each one's blob size
+    std::vector<uint64_t> el_off_;                      ///< ...and its place in the arena (plan + 1 entries)
+    int64_t el_reserve_ = 0;                            ///< free VRAM the tier keeps on the card
+    std::mutex el_mu_;
+    std::thread el_thr_;
+    std::mutex el_wait_mu_;
+    std::condition_variable el_cv_;
+    bool el_stop_ = false;                              ///< under el_wait_mu_
+    std::atomic<int64_t> el_need_{0};                   ///< bytes the thread wants back (0: none)
+    std::atomic<bool> el_prompt_{false};
     static bool hook_begin(void* ctx, const peer_fused::WindowHost& w, std::string& err);
     static bool hook_end(void* ctx, std::string& err);
     static void hook_flush(void* ctx);

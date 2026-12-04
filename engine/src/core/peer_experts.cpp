@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -42,6 +43,8 @@ namespace {
 
 constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // entries per layer: a window's rows x top-10
+constexpr uint64_t kElChunk = 64ull << 20;   // STRATA_PEER2_ELASTIC: VRAM is taken and given back in these
+constexpr size_t kElMinSlots = 16;           // ...and the tier never goes below this many experts
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
@@ -240,7 +243,158 @@ bool PeerExperts::fused_hostwait() {
 
 PeerExperts::~PeerExperts() { close(); }
 
+// ====================================================================================================================
+// STRATA_PEER2_ELASTIC=1 (docs/PEER2_ELASTIC.md; the rules are in the header)
+// ====================================================================================================================
+bool PeerExperts::elastic_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PEER2_ELASTIC"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+
+int64_t PeerExperts::elastic_free() const {
+    On on(device_);
+    return (int64_t) device_free_wide();
+}
+
+bool PeerExperts::elastic_shrink_by(int64_t bytes, std::string& err) {
+    const int64_t have = cache_.slots(), floor = std::min<int64_t>(have, (int64_t) kElMinSlots);
+    int64_t n = have;
+    while (n > floor && (int64_t) (el_off_[(size_t) have] - el_off_[(size_t) n]) < bytes) --n;
+    if (n >= have) return true;   // at the floor: nothing left to give
+    for (int64_t s = n; s < have; ++s) {
+        const auto& pr = el_plan_[(size_t) s];
+        res_[(size_t) (pr.first * n_expert_ + pr.second)] = kNotResident;
+    }
+    On on(device_);
+    if (!ck(cudaDeviceSynchronize(), "elastic: the device before a shrink", err)) return false;   // nothing reads the slots
+    if (!cache_.elastic_shrink(n, err)) return false;
+    resident_ = n;
+    return true;
+}
+
+bool PeerExperts::elastic_grow_by(int64_t bytes, std::string& err) {
+    const int64_t have = cache_.slots();
+    int64_t n = have;
+    while (n < (int64_t) el_plan_.size() && (int64_t) (el_off_[(size_t) n + 1] - el_off_[(size_t) have]) <= bytes) ++n;
+    if (n == have) return true;
+    On on(device_);
+    if (!cache_.elastic_grow(std::vector<int64_t>(el_bytes_.begin() + (ptrdiff_t) have, el_bytes_.begin() + (ptrdiff_t) n), err)) return false;
+    if (!ck(cudaDeviceSynchronize(), "elastic: the new slots", err)) return false;   // (zeroed on the legacy stream)
+    for (int64_t s = have; s < n; ++s) {
+        const auto& pr = el_plan_[(size_t) s];
+        const uint8_t* b = src_->blob(pr.first, pr.second);
+        if (b == nullptr || !cache_.fill_slot_blocking((int32_t) s, b, err, el_bytes_[(size_t) s])) {
+            if (err.empty()) err = "elastic: an expert has no copy in RAM";
+            std::string e2;   // the slots filled so far are not published: all of them go back
+            for (int64_t t = have; t < s; ++t) {
+                const auto& q = el_plan_[(size_t) t];
+                res_[(size_t) (q.first * n_expert_ + q.second)] = kNotResident;
+            }
+            (void) cudaDeviceSynchronize();
+            (void) cache_.elastic_shrink(have, e2);
+            return false;
+        }
+        res_[(size_t) (pr.first * n_expert_ + pr.second)] = (int32_t) s;
+    }
+    resident_ = n;
+    return true;
+}
+
+bool PeerExperts::elastic_tick(std::string& err) {
+    if (!el_on_) return true;
+    const int64_t need = el_need_.load(std::memory_order_acquire);
+    if (need <= 0 || window_open_.load(std::memory_order_acquire)) return true;
+    const int64_t before = cache_.slots();
+    if (!elastic_shrink_by(need, err)) { err = "peer experts: " + err; return false; }
+    el_need_.store(0, std::memory_order_release);
+    if (cache_.slots() != before)
+        std::fprintf(stderr, "strata peer2 elastic: GPU %d: -%lld experts while writing -> %lld, %.2f GiB\n", device_,
+                     (long long) (before - cache_.slots()), (long long) cache_.slots(), cache_.gib());
+    return true;
+}
+
+void PeerExperts::elastic_start() {
+    if (!el_on_ || el_thr_.joinable()) return;
+    std::fprintf(stderr, "strata peer2 elastic: GPU %d: on: %lld of %lld planned experts on the card (%.2f GiB), keeps %lld MiB of "
+                         "the card free (%lld MiB now)\n", device_, (long long) cache_.slots(), (long long) el_plan_.size(),
+                 cache_.gib(), (long long) (el_reserve_ >> 20), (long long) (elastic_free() >> 20));
+    el_stop_ = false;
+    el_thr_ = std::thread([this] { elastic_loop(); });
+}
+
+void PeerExperts::elastic_stop() {
+    if (!el_thr_.joinable()) return;
+    { std::lock_guard<std::mutex> lk(el_wait_mu_); el_stop_ = true; }
+    el_cv_.notify_all();
+    el_thr_.join();
+}
+
+void PeerExperts::elastic_loop() {
+    using Clk = std::chrono::steady_clock;
+    constexpr auto kPeriod = std::chrono::milliseconds(250);
+    constexpr int64_t kMiB = 1ll << 20, kHyst = 256 * kMiB, kGrowMax = 1024 * kMiB;
+    Clk::time_point calm = Clk::now(), last_grow{};
+    int64_t low = std::numeric_limits<int64_t>::max();   // the least free VRAM since `calm`
+    int backoff = 1;
+    auto again = [&] { calm = Clk::now(); low = std::numeric_limits<int64_t>::max(); };
+    auto stopped = [&] { std::lock_guard<std::mutex> lk(el_wait_mu_); return el_stop_; };
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(el_wait_mu_);
+            if (el_cv_.wait_for(lk, kPeriod, [&] { return el_stop_; })) return;
+        }
+        const int64_t fr = elastic_free();
+        std::string err;
+        if (fr < el_reserve_) {
+            // a reading near 0 only says "at least this short" (WDDM pages from there on): a whole GiB then
+            const int64_t need = fr < 64 * kMiB ? 1024 * kMiB : el_reserve_ - fr + (int64_t) kElChunk;
+            if (last_grow.time_since_epoch().count() != 0 && Clk::now() - last_grow < std::chrono::seconds(60))
+                backoff = std::min(backoff * 2, 8);   // it grew too far
+            last_grow = {};
+            again();
+            el_need_.store(need, std::memory_order_release);
+            std::unique_lock<std::mutex> lk(el_mu_, std::try_to_lock);
+            if (!lk.owns_lock() || window_open_.load(std::memory_order_acquire)) continue;   // the request's safe point does it
+            const int64_t before = cache_.slots();
+            const bool ok = elastic_shrink_by(need, err);
+            el_need_.store(0, std::memory_order_release);
+            if (!ok) std::fprintf(stderr, "strata peer2 elastic: GPU %d: shrinking failed: %s\n", device_, err.c_str());
+            else if (cache_.slots() != before)
+                std::fprintf(stderr, "strata peer2 elastic: GPU %d: %lld MiB free: -%lld experts -> %lld, %.2f GiB\n", device_,
+                             (long long) (fr / kMiB), (long long) (before - cache_.slots()), (long long) cache_.slots(), cache_.gib());
+            continue;
+        }
+        el_need_.store(0, std::memory_order_release);
+        low = std::min(low, fr);
+        if (Clk::now() - calm < std::chrono::seconds(5) * backoff) continue;
+        int64_t spare = std::min(low - el_reserve_ - kHyst, kGrowMax);
+        again();
+        if (spare < (int64_t) kElChunk || el_prompt_.load(std::memory_order_acquire)) continue;
+        int64_t grown = 0;
+        while (spare >= (int64_t) kElChunk && !stopped()) {   // a chunk at a time: a request waits for one at most
+            std::unique_lock<std::mutex> lk(el_mu_, std::try_to_lock);
+            if (!lk.owns_lock() || el_prompt_.load(std::memory_order_acquire) || window_open_.load(std::memory_order_acquire)) break;
+            const int64_t before = cache_.slots();
+            if (!elastic_grow_by((int64_t) kElChunk, err)) {
+                std::fprintf(stderr, "strata peer2 elastic: GPU %d: growing stopped: %s\n", device_, err.c_str());
+                break;
+            }
+            if (cache_.slots() == before) break;   // the whole plan is on the card
+            grown += cache_.slots() - before;
+            spare -= (int64_t) kElChunk;
+            last_grow = Clk::now();
+            if (elastic_free() < el_reserve_) break;   // the next reading gives it back
+        }
+        if (grown > 0)
+            std::fprintf(stderr, "strata peer2 elastic: GPU %d: +%lld experts -> %lld of %lld, %.2f GiB; %lld MiB free\n", device_,
+                         (long long) grown, (long long) resident_, (long long) el_plan_.size(), cache_.gib(),
+                         (long long) (elastic_free() / kMiB));
+        again();
+    }
+}
+
 void PeerExperts::close() {
+    elastic_stop();
     if (device_ < 0) return;
     // STRATA_PEER_FUSED: a window's kernel may still be waiting for a doorbell that will never come: make it leave
     // (abort word + bounded drain) before the stream it runs on is destroyed
@@ -316,6 +470,10 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                        std::string& err, const PeerExperts* before, int ordinal, double share) {
     close();
     ordinal_ = ordinal;
+    el_on_ = false;
+    el_plan_.clear();
+    el_bytes_.clear();
+    el_off_.clear();
     left_.clear();
     left_count_ = took_left_ = 0;
     int count = 0;
@@ -466,8 +624,37 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     // `split_lend_slots` / `relayout` can take the tier's tail (the slots >= first: the pairs picked last here, the
     // coldest in rank order) as the stage's prompt buffers, as it does with the primary's cache.  The fill order
     // below is what makes the tail the cold end: slot 0 is the hottest pair the primary does not hold.
-    const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
-                                   : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
+    // STRATA_PEER2_ELASTIC: `pick` (what the reserve allows, as without it) is the plan; what opens now is the part of it
+    // the card really has room for, and the rest comes when there is
+    bool opened = false;
+    if (ordinal_ == 1 && elastic_env() && lay.native) {
+        const char* a2 = std::getenv("STRATA_PEER2_ADAPT");
+        if (a2 != nullptr && std::atoi(a2) != 0) {
+            std::fprintf(stderr, "strata peer2 elastic: off: STRATA_PEER2_ADAPT=1 moves the pairs the plan keeps in place\n");
+        } else {
+            el_reserve_ = (int64_t) std::max(64, env_int("STRATA_PEER2_ELASTIC_RESERVE_MIB", 600)) << 20;
+            const int64_t room = elastic_free() - el_reserve_;
+            std::vector<uint64_t> off(sizes.size() + 1, 0);
+            for (size_t i = 0; i < sizes.size(); ++i) off[i + 1] = off[i] + (uint64_t) (sizes[i] + 255) / 256 * 256;
+            size_t live = sizes.size();
+            while (live > 0 && (int64_t) off[live] + (int64_t) kElChunk > room) --live;   // (whole chunks are mapped)
+            live = std::min(sizes.size(), std::max(live, kElMinSlots));
+            const std::vector<int64_t> first(sizes.begin(), sizes.begin() + (ptrdiff_t) live);
+            std::string why;
+            if (cache_.open_sized_elastic(first, n_layers, n_expert, off.back() + kElChunk, kElChunk, why)) {
+                opened = el_on_ = true;
+                el_plan_ = pick;
+                el_bytes_ = sizes;
+                el_off_ = std::move(off);
+                pick.resize(live);
+            } else {
+                std::fprintf(stderr, "strata peer2 elastic: off: %s\n", why.c_str());
+            }
+        }
+    }
+    if (!opened)
+        opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
+                            : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
     if (!opened) { err = "peer experts: " + err; close(); return false; }
     // open() zeroes the arena with cudaMemset on the legacy stream, which is not ordered against the non-blocking
     // refill stream: wait for it, or the zeroing can land on top of the fills
@@ -1138,7 +1325,7 @@ bool PeerExperts::fused_open(std::string& err) {
 
     // ---- VRAM (s.3) and the pinned ownership rows (s.4); d_q8_, d_scratch_ and d_out_ are the per-layer path's
     const size_t own_n = (size_t) (n_layers_ * n_expert_);
-    const int64_t slots = cache_.slots();
+    const int64_t slots = std::max<int64_t>(cache_.slots(), (int64_t) el_plan_.size());   // (elastic: every slot the tier may have)
     if (!ck(cudaMalloc((void**) &d_own_, own_n * sizeof(int32_t)), "fused ownership table", err) ||
         !ck(cudaMemset(d_own_, 0xFF, own_n * sizeof(int32_t)), "fused ownership table zeroing", err) ||   // every word -1
         !ck(cudaHostAlloc((void**) &h_own_, own_n * sizeof(int32_t), cudaHostAllocPortable), "fused ownership staging", err) ||
@@ -1154,7 +1341,9 @@ bool PeerExperts::fused_open(std::string& err) {
     std::memset(h_own_, 0xFF, own_n * sizeof(int32_t));
     {   // slot -> blob address: the slots do not move (adapt refills a victim's slot in place, the same layer)
         std::vector<unsigned long long> ptrs((size_t) std::max<int64_t>(slots, 1), 0ull);
-        for (int64_t s = 0; s < slots; ++s) ptrs[(size_t) s] = (unsigned long long) cache_.device_slot((int32_t) s);
+        for (int64_t s = 0; s < slots; ++s) 
+            ptrs[(size_t) s] = el_on_ ? (unsigned long long) (cache_.device_slot(0) + el_off_[(size_t) s])
+                                      : (unsigned long long) cache_.device_slot((int32_t) s);
         if (!ck(cudaMemcpy(d_slot_ptr_, ptrs.data(), ptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice), "fused slot table copy", err))
             return false;
     }
