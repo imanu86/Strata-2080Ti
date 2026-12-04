@@ -712,8 +712,8 @@ int main(int argc, char** argv) {
         {
             const QsaState& st0 = tmp.ss.qsa_states[tmp.ss.qsa_ord0];
             expect(st0.host.present() == (kv_mode == 1), "the host copy's presence does not follow kv_mode");
-            expect((st0.host_base != nullptr) == (kv_mode == 1) && (st0.host_bytes > 0) == (kv_mode == 1),
-                   "host_base / host_bytes do not follow the host copy (kv_mode " + num(kv_mode) + ")");
+            expect((st0.host_cpu_base != nullptr) == (kv_mode == 1) && (st0.host_allocation_bytes > 0) == (kv_mode == 1),
+                   "host_cpu_base / host_allocation_bytes do not follow the host copy (kv_mode " + num(kv_mode) + ")");
             expect(st0.host_step != nullptr && st0.host_pos != nullptr, "a carved state has no pinned step / position staging");
         }
         {
