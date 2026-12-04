@@ -21,6 +21,17 @@ temperatura 0). Riserva della 3060 a 4500 MiB solo nel banco: vedi sotto.
 - Scelte del merge: `SA_CHAIN` lascia il posto a `chain_extend` di upstream (solo pipeline a due finestre, che il Daily non usa); la scheda
   principale usa i kernel degli esperti di upstream, il server persistente tiene i suoi corpi.
 
+## Senza la 3060 (due schede)
+
+Stessi due motori con `CUDA_VISIBLE_DEVICES=0,2` e `--peer-device 1`, due avvii a braccio. La 3060 fa solo lo schermo.
+
+| | Daily attuale | Allineato + HC_FAST + ROUTED_STREAM=2 |
+|---|---|---|
+| Scrittura in chat, t/s (con tre schede) | 96 (110) | 105 (113) |
+| Scrittura 4K / 32K, t/s | 98 / 104 | 101 / 107 |
+| Primo token, turni da 1000-1800 token nuovi | 4,1 s | 3,27 s |
+| Lettura 4K / 32K, t/s | 1005 / 1514 | 937 / 1413 |
+
 ## Da sapere
 
 Il secondo server sulla 3060 non si apre quando i programmi sullo schermo occupano molta VRAM: `PeerExperts::open` calcola lo spazio con
